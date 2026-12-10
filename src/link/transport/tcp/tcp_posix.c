@@ -264,10 +264,12 @@ static void _z_tcp_posix_close(_z_sys_net_socket_t *sock) {
 static size_t _z_tcp_posix_read(_z_sys_net_socket_t sock, uint8_t *ptr, size_t len) {
     ssize_t rb = recv(sock._fd, ptr, len, 0);
     if (rb < (ssize_t)0) {
-        if (errno != EAGAIN) {
-            _Z_DEBUG("Errno: %d\n", errno);
+        if ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)) {
+            return SIZE_MAX;  // nothing within the receive timeout
         }
-        return SIZE_MAX;
+        // The link is gone (reset by the peer): report it as closed, as recv() reports an orderly close.
+        _Z_DEBUG("Errno: %d\n", errno);
+        return 0;
     }
 
     return (size_t)rb;

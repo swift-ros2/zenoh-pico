@@ -79,25 +79,35 @@ static z_result_t _z_unicast_process_messages(_z_transport_unicast_t *ztu, _z_tr
     return _Z_RES_OK;
 }
 
-static bool _z_unicast_client_read(_z_transport_unicast_t *ztu, _z_transport_peer_unicast_t *peer, size_t *to_read) {
+// The result of one client read: a whole message to process, nothing yet, or a link that is gone.
+typedef enum { _Z_CLIENT_READ_MESSAGE, _Z_CLIENT_READ_PENDING, _Z_CLIENT_READ_CLOSED } _z_client_read_result_t;
+
+static _z_client_read_result_t _z_unicast_client_read(_z_transport_unicast_t *ztu, _z_transport_peer_unicast_t *peer,
+                                                      size_t *to_read) {
     switch (ztu->_common._link->_cap._flow) {
         case Z_LINK_CAP_FLOW_STREAM:
             if (_z_zbuf_len(&ztu->_common._zbuf) < _Z_MSG_LEN_ENC_SIZE) {
-                _z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket);
+                if ((_z_zbuf_space_left(&ztu->_common._zbuf) > 0) &&
+                    (_z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket) == 0)) {
+                    return _Z_CLIENT_READ_CLOSED;
+                }
                 if (_z_zbuf_len(&ztu->_common._zbuf) < _Z_MSG_LEN_ENC_SIZE) {
                     _z_zbuf_compact(&ztu->_common._zbuf);
-                    return false;
+                    return _Z_CLIENT_READ_PENDING;
                 }
             }
             // Get stream size
             *to_read = _z_read_stream_size(&ztu->_common._zbuf);
             // Read data
             if (_z_zbuf_len(&ztu->_common._zbuf) < *to_read) {
-                _z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket);
+                if ((_z_zbuf_space_left(&ztu->_common._zbuf) > 0) &&
+                    (_z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket) == 0)) {
+                    return _Z_CLIENT_READ_CLOSED;
+                }
                 if (_z_zbuf_len(&ztu->_common._zbuf) < *to_read) {
                     _z_zbuf_set_rpos(&ztu->_common._zbuf, _z_zbuf_get_rpos(&ztu->_common._zbuf) - _Z_MSG_LEN_ENC_SIZE);
                     _z_zbuf_compact(&ztu->_common._zbuf);
-                    return false;
+                    return _Z_CLIENT_READ_PENDING;
                 }
             }
             break;
@@ -105,13 +115,13 @@ static bool _z_unicast_client_read(_z_transport_unicast_t *ztu, _z_transport_pee
             _z_zbuf_compact(&ztu->_common._zbuf);
             *to_read = _z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket);
             if (*to_read == SIZE_MAX) {
-                return false;
+                return _Z_CLIENT_READ_PENDING;
             }
             break;
         default:
             break;
     }
-    return true;
+    return _Z_CLIENT_READ_MESSAGE;
 }
 
 z_result_t _zp_unicast_read(_z_transport_unicast_t *ztu, bool single_read) {
@@ -133,9 +143,12 @@ z_result_t _zp_unicast_read(_z_transport_unicast_t *ztu, bool single_read) {
         _z_zbuf_reset(&ztu->_common._zbuf);
         size_t to_read = 0;
         // Retrieve data if any
-        if (_z_unicast_client_read(ztu, curr_peer, &to_read)) {
+        _z_client_read_result_t read_res = _z_unicast_client_read(ztu, curr_peer, &to_read);
+        if (read_res == _Z_CLIENT_READ_MESSAGE) {
             // Process data
             _Z_RETURN_IF_ERR(_z_unicast_process_messages(ztu, curr_peer, to_read))
+        } else if (read_res == _Z_CLIENT_READ_CLOSED) {
+            _Z_ERROR_RETURN(_Z_ERR_TRANSPORT_RX_FAILED);
         } else {
             return _Z_NO_DATA_PROCESSED;
         }
@@ -390,7 +403,13 @@ _z_fut_fn_result_t _zp_unicast_read_task_fn(void *ztu_arg, _z_executor_t *execut
         assert(curr_peer != NULL);
         size_t to_read = 0;
         // Retrieve data
-        if (!_z_unicast_client_read(ztu, curr_peer, &to_read)) {
+        _z_client_read_result_t read_res = _z_unicast_client_read(ztu, curr_peer, &to_read);
+        if (read_res == _Z_CLIENT_READ_CLOSED) {
+            // THIS LOG STRING USED IN TEST, change with caution
+            _Z_INFO("Closing session because the link was closed");
+            return _zp_unicast_failed_result(ztu, executor);
+        }
+        if (read_res == _Z_CLIENT_READ_PENDING) {
             // nothing to read
 #if Z_RUNTIME_IDLE_READ_TASK_SLEEP > 0
             return _z_fut_fn_result_wake_up_after(Z_RUNTIME_IDLE_READ_TASK_SLEEP);
