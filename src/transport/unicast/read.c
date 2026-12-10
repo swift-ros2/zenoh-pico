@@ -82,13 +82,28 @@ static z_result_t _z_unicast_process_messages(_z_transport_unicast_t *ztu, _z_tr
 // The result of one client read: a whole message to process, nothing yet, or a link that is gone.
 typedef enum { _Z_CLIENT_READ_MESSAGE, _Z_CLIENT_READ_PENDING, _Z_CLIENT_READ_CLOSED } _z_client_read_result_t;
 
+// Whether a stream read that returned `rb` found the link closed. Only a POSIX TCP socket says so with 0 bytes: recv()
+// returns 0 there only after the peer closed the link, and the TCP layer reports a failed link the same way. Other
+// links return 0 for a read that found nothing yet (TLS while it waits for a record, some platforms' TCP).
+static bool _z_unicast_stream_read_closed(const _z_link_t *link, size_t rb) {
+#if defined(ZP_PLATFORM_SOCKET_POSIX)
+    return (rb == 0) && (link->_type == _Z_LINK_TYPE_TCP);
+#else
+    _ZP_UNUSED(link);
+    _ZP_UNUSED(rb);
+    return false;
+#endif
+}
+
 static _z_client_read_result_t _z_unicast_client_read(_z_transport_unicast_t *ztu, _z_transport_peer_unicast_t *peer,
                                                       size_t *to_read) {
     switch (ztu->_common._link->_cap._flow) {
         case Z_LINK_CAP_FLOW_STREAM:
             if (_z_zbuf_len(&ztu->_common._zbuf) < _Z_MSG_LEN_ENC_SIZE) {
                 if ((_z_zbuf_space_left(&ztu->_common._zbuf) > 0) &&
-                    (_z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket) == 0)) {
+                    _z_unicast_stream_read_closed(
+                        ztu->_common._link,
+                        _z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket))) {
                     return _Z_CLIENT_READ_CLOSED;
                 }
                 if (_z_zbuf_len(&ztu->_common._zbuf) < _Z_MSG_LEN_ENC_SIZE) {
@@ -101,7 +116,9 @@ static _z_client_read_result_t _z_unicast_client_read(_z_transport_unicast_t *zt
             // Read data
             if (_z_zbuf_len(&ztu->_common._zbuf) < *to_read) {
                 if ((_z_zbuf_space_left(&ztu->_common._zbuf) > 0) &&
-                    (_z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket) == 0)) {
+                    _z_unicast_stream_read_closed(
+                        ztu->_common._link,
+                        _z_link_socket_recv_zbuf(ztu->_common._link, &ztu->_common._zbuf, peer->_socket))) {
                     return _Z_CLIENT_READ_CLOSED;
                 }
                 if (_z_zbuf_len(&ztu->_common._zbuf) < *to_read) {
