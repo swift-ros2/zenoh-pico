@@ -60,6 +60,48 @@ static void _z_tcp_posix_endpoint_clear(_z_sys_net_endpoint_t *ep) {
     ep->_iptcp = NULL;
 }
 
+// How fast a link whose peer stopped answering (no ACK comes back: the network is gone, the host is down) fails.
+// The system's keepalive starts after two hours, and unacknowledged data is retried for minutes; a session would
+// otherwise wait for the peer's lease. A failed link makes recv() fail, which the transport reads as a closed link.
+#ifndef Z_CONFIG_TCP_KEEPALIVE_IDLE_S
+#define Z_CONFIG_TCP_KEEPALIVE_IDLE_S 5
+#endif
+#ifndef Z_CONFIG_TCP_KEEPALIVE_INTERVAL_S
+#define Z_CONFIG_TCP_KEEPALIVE_INTERVAL_S 2
+#endif
+#ifndef Z_CONFIG_TCP_KEEPALIVE_COUNT
+#define Z_CONFIG_TCP_KEEPALIVE_COUNT 3
+#endif
+#ifndef Z_CONFIG_TCP_UNACKED_TIMEOUT_S
+#define Z_CONFIG_TCP_UNACKED_TIMEOUT_S 10
+#endif
+
+// Best effort: an option the platform does not have is skipped, and a failure leaves the system's value.
+static void _z_tcp_posix_set_liveness(int fd) {
+    int idle = Z_CONFIG_TCP_KEEPALIVE_IDLE_S;
+#if defined(TCP_KEEPIDLE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)  // Darwin
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+    (void)idle;
+#if defined(TCP_KEEPINTVL)
+    int interval = Z_CONFIG_TCP_KEEPALIVE_INTERVAL_S;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+#endif
+#if defined(TCP_KEEPCNT)
+    int count = Z_CONFIG_TCP_KEEPALIVE_COUNT;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#endif
+#if defined(TCP_USER_TIMEOUT)  // Linux, Android
+    unsigned int unacked_ms = (unsigned int)Z_CONFIG_TCP_UNACKED_TIMEOUT_S * 1000U;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &unacked_ms, sizeof(unacked_ms));
+#elif defined(TCP_RXT_CONNDROPTIME)  // Darwin
+    int unacked_s = Z_CONFIG_TCP_UNACKED_TIMEOUT_S;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &unacked_s, sizeof(unacked_s));
+#endif
+}
+
 static z_result_t _z_tcp_posix_open(_z_sys_net_socket_t *sock, const _z_sys_net_endpoint_t endpoint, uint32_t tout) {
     z_result_t ret = _Z_RES_OK;
 
@@ -78,6 +120,9 @@ static z_result_t _z_tcp_posix_open(_z_sys_net_socket_t *sock, const _z_sys_net_
             (setsockopt(sock->_fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&flags, sizeof(flags)) < 0)) {
             _Z_ERROR_LOG(_Z_ERR_GENERIC);
             ret = _Z_ERR_GENERIC;
+        }
+        if (ret == _Z_RES_OK) {
+            _z_tcp_posix_set_liveness(sock->_fd);
         }
 #if Z_FEATURE_TCP_NODELAY == 1
         if ((ret == _Z_RES_OK) &&
@@ -235,6 +280,7 @@ static z_result_t _z_tcp_posix_accept(const _z_sys_net_socket_t *sock_in, _z_sys
         close(con_socket);
         _Z_ERROR_RETURN(_Z_ERR_GENERIC);
     }
+    _z_tcp_posix_set_liveness(con_socket);
 #if Z_FEATURE_TCP_NODELAY == 1
     if (setsockopt(con_socket, IPPROTO_TCP, TCP_NODELAY, (void *)&flags, sizeof(flags)) < 0) {
         close(con_socket);
@@ -264,10 +310,13 @@ static void _z_tcp_posix_close(_z_sys_net_socket_t *sock) {
 static size_t _z_tcp_posix_read(_z_sys_net_socket_t sock, uint8_t *ptr, size_t len) {
     ssize_t rb = recv(sock._fd, ptr, len, 0);
     if (rb < (ssize_t)0) {
-        if (errno != EAGAIN) {
-            _Z_DEBUG("Errno: %d\n", errno);
+        if ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)) {
+            return SIZE_MAX;  // nothing within the receive timeout
         }
-        return SIZE_MAX;
+        // The link is gone (reset by the peer, or the keepalive or the unacknowledged data timed out): report it as
+        // closed, as recv() reports an orderly close.
+        _Z_DEBUG("Errno: %d\n", errno);
+        return 0;
     }
 
     return (size_t)rb;

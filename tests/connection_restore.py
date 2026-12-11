@@ -9,7 +9,12 @@ import urllib.request
 
 ROUTER_INIT_TIMEOUT_S = 3
 WAIT_MESSAGE_TIMEOUT_S = 15
-DISCONNECT_MESSAGES = ["Closing session because it has expired", "Send keep alive failed"]
+DISCONNECT_MESSAGES = [
+    "Closing session because it has expired",
+    "Send keep alive failed",
+    "Closing session because the link was closed",
+]
+LINK_CLOSED_MESSAGES = ["Closing session because the link was closed"]
 CONNECT_MESSAGES = ["Z_OPEN(Ack)"]
 LIVELINESS_TOKEN_ALIVE_MESSAGES = ["[LivelinessSubscriber] New alive token"]
 LIVELINESS_TOKEN_DROP_MESSAGES = ["[LivelinessSubscriber] Dropped token"]
@@ -30,6 +35,9 @@ STDBUF_CMD = ["stdbuf", "-o0"]
 DIR_EXAMPLES = "build/examples"
 ACTIVE_CLIENT_COMMAND = STDBUF_CMD + [f'{DIR_EXAMPLES}/z_pub', '-e', f'tcp/127.0.0.1:{ZENOH_PORT}']
 PASSIVE_CLIENT_COMMAND = STDBUF_CMD + [f'{DIR_EXAMPLES}/z_sub', '-e', f'tcp/127.0.0.1:{ZENOH_PORT}']
+
+DIRECT_ACTIVE_CLIENT_COMMAND = STDBUF_CMD + [f'{DIR_EXAMPLES}/z_pub', '-e', f'tcp/127.0.0.1:{ROUTER_PORT}']
+DIRECT_PASSIVE_CLIENT_COMMAND = STDBUF_CMD + [f'{DIR_EXAMPLES}/z_sub', '-e', f'tcp/127.0.0.1:{ROUTER_PORT}']
 
 LIVELINESS_CLIENT_COMMAND = STDBUF_CMD + [f'{DIR_EXAMPLES}/z_liveliness', '-e', f'tcp/127.0.0.1:{ZENOH_PORT}']
 LIVELINESS_SUB_CLIENT_COMMAND = STDBUF_CMD + [f'{DIR_EXAMPLES}/z_sub_liveliness', '-h', '-e', f'tcp/127.0.0.1:{ZENOH_PORT}']
@@ -256,6 +264,58 @@ def test_router_restart(router_command, client_command, timeout):
         terminate_processes(client_process_list + router_process_list)
 
 
+def process_cpu_seconds(pid):
+    with open(f"/proc/{pid}/stat") as stat:
+        fields = stat.read().rsplit(")", 1)[1].split()
+    # utime and stime are fields 14 and 15 of the line, 12 and 13 after the command name.
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def test_router_kill_closes_at_once(router_command, client_command):
+    """A router that dies closes its TCP connections: the client must close its session at once, without
+    spinning on a socket that reads 0 bytes until the lease or a keep-alive gives up."""
+    print(f"Router kill test {client_command}")
+    router_output = []
+    client_output = []
+    router_process_list = []
+    client_process_list = []
+    try:
+        run_background(router_command, router_output, router_process_list)
+        time.sleep(ROUTER_INIT_TIMEOUT_S)
+
+        run_background(client_command, client_output, client_process_list)
+
+        wait_connect(client_output)
+        time.sleep(1)
+        client_output.clear()
+
+        pid = client_process_list[0].pid
+        cpu_before = process_cpu_seconds(pid)
+        print("Kill router...")
+        for process in router_process_list:
+            process.kill()
+        killed_at = time.time()
+
+        closed_at = None
+        while time.time() - killed_at < 3:
+            if any(message in line for line in client_output for message in LINK_CLOSED_MESSAGES):
+                closed_at = time.time()
+                break
+            time.sleep(0.05)
+        time.sleep(max(0.0, killed_at + 3 - time.time()))
+        cpu_used = process_cpu_seconds(pid) - cpu_before
+        print(f"Client CPU in the 3 s after the kill: {cpu_used:.2f} s")
+        if closed_at is None:
+            raise Exception("The session did not close within 3 s of the router's death.")
+        print(f"Session closed {closed_at - killed_at:.2f} s after the kill.")
+        if cpu_used > 0.5:
+            raise Exception(f"The client used {cpu_used:.2f} s of CPU in the 3 s after the router died.")
+
+        print(f"Router kill test {client_command} passed")
+    finally:
+        terminate_processes(client_process_list + router_process_list)
+
+
 def test_liveliness_drop(router_command, liveliness_command, liveliness_sub_command):
     print(f"Liveliness drop test")
     router_output = []
@@ -478,6 +538,10 @@ def main():
         # timeout more than session timeout
         test_router_restart(router_command, ACTIVE_CLIENT_COMMAND, 15)
         test_router_restart(router_command, PASSIVE_CLIENT_COMMAND, 15)
+
+        # A router that dies is noticed at once, without a busy loop
+        test_router_kill_closes_at_once(router_command, DIRECT_ACTIVE_CLIENT_COMMAND)
+        test_router_kill_closes_at_once(router_command, DIRECT_PASSIVE_CLIENT_COMMAND)
 
         # Existing z_pub <-> z_sub communication survives a router restart
         test_pub_sub_survive_router_restart(router_command,
