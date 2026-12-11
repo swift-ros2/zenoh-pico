@@ -23,7 +23,7 @@
 
 /*--- CMake generated config; pass values to CMake to change the following tokens ---*/
 #define Z_FRAG_MAX_SIZE 67108864
-#define Z_BATCH_UNICAST_SIZE 2048
+#define Z_BATCH_UNICAST_SIZE 16384
 #define Z_BATCH_MULTICAST_SIZE 2048
 #define Z_CONFIG_SOCKET_TIMEOUT 100
 #define Z_TRANSPORT_LEASE 10000
